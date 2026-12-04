@@ -21,6 +21,12 @@
  *     back (config end markers are checked first).
  *   - 258a:010c and 3554:fa09 are shared with other products, so nothing is
  *     registered until the config block reads back in the documented layout.
+ *   - Over the dongle every radio command except direct-LED (0x08) resets the
+ *     keyboard's sleep timer (firmware radio handler, 0x2067), so a periodic
+ *     read keeps it awake for ever.  The dongle path therefore never polls
+ *     once the keyboard is identified: it reacts to the keyboard's own
+ *     unsolicited 0x0A frames (link state, battery) and reads only after one
+ *     of them, when the keyboard is awake anyway.
  */
 
 #include <linux/completion.h>
@@ -47,8 +53,9 @@
 #define MK75_RX_REPORT_LEN		20
 
 #define MK75_CFG_LEN			128
-#define MK75_POLL_INTERVAL		(30 * HZ)
-#define MK75_MAX_FAILS			4	/* dongle: polls before we drop out */
+#define MK75_POLL_INTERVAL		(30 * HZ)	/* cable only */
+#define MK75_PROBE_INTERVAL		(10 * HZ)	/* dongle: retry after a failed read */
+#define MK75_MAX_FAILS			4	/* dongle: failed reads before we stop and wait for the keyboard */
 
 /* config block byte offsets */
 #define CFG_GLOBAL_SWITCH	5
@@ -99,6 +106,9 @@ struct mk75 {
 	u8 power_flags;
 	bool power_known;
 	bool link_up;			/* dongle only */
+	bool link_down;			/* dongle: the keyboard reported its link down */
+	bool batt_extra_known;		/* dongle: last battery report's flag byte */
+	u8 batt_extra;
 
 	/* ---- features ---- */
 	bool features_up;
@@ -675,6 +685,21 @@ static void mk75_poll_work(struct work_struct *work)
 	struct mk75 *k = container_of(work, struct mk75, poll.work);
 	int ret;
 
+	/*
+	 * Dongle: the keyboard said its link is down (asleep, or gone to the
+	 * cable).  Do not talk to it: any command would reset its sleep timer or
+	 * wake it.  Drop the battery and LED so no stale copy lingers; they come
+	 * back when the link-up event (or a battery report) triggers a read.
+	 */
+	if (k->wireless && READ_ONCE(k->link_down)) {
+		if (k->features_up) {
+			hid_info(k->hdev, "mk75: keyboard gone from the dongle\n");
+			mk75_unregister_features(k);
+		}
+		k->fails = 0;
+		return;
+	}
+
 	mutex_lock(&k->cfg_lock);
 	ret = mk75_cfg_read(k);
 	mutex_unlock(&k->cfg_lock);
@@ -701,18 +726,32 @@ static void mk75_poll_work(struct work_struct *work)
 			mutex_unlock(&k->cfg_lock);
 			mk75_poll_power(k);
 		}
-	} else if (k->wireless && k->features_up && ++k->fails >= MK75_MAX_FAILS) {
-		/*
-		 * The keyboard stopped answering through the dongle (asleep, or
-		 * switched to the cable): drop out so a stale second
-		 * kbd_backlight and battery do not linger.  We re-register as
-		 * soon as it answers again.
-		 */
+		/* Cable: keep polling.  Dongle: done, events drive the rest. */
+		if (!k->wireless)
+			schedule_delayed_work(&k->poll, MK75_POLL_INTERVAL);
+		return;
+	}
+
+	if (!k->wireless) {
+		schedule_delayed_work(&k->poll, MK75_POLL_INTERVAL);
+		return;
+	}
+
+	/*
+	 * Dongle, no answer: it is asleep or away.  Retry a few times (right
+	 * after load or after a wake event), then stop: polling a sleeping
+	 * keyboard is what keeps it from ever sleeping.  A link or battery
+	 * event restarts the attempt.
+	 */
+	if (++k->fails < MK75_MAX_FAILS) {
+		schedule_delayed_work(&k->poll, MK75_PROBE_INTERVAL);
+		return;
+	}
+	k->fails = 0;
+	if (k->features_up) {
 		hid_info(k->hdev, "mk75: keyboard gone from the dongle\n");
 		mk75_unregister_features(k);
-		k->fails = 0;
 	}
-	schedule_delayed_work(&k->poll, MK75_POLL_INTERVAL);
 }
 
 static void mk75_event_work(struct work_struct *work)
@@ -754,15 +793,26 @@ static int mk75_raw_event(struct hid_device *hdev, struct hid_report *report,
 			spin_lock_irqsave(&k->state_lock, flags);
 			k->link_up = data[6];
 			spin_unlock_irqrestore(&k->state_lock, flags);
+			WRITE_ONCE(k->link_down, !data[6]);
 			if (k->psy)
 				power_supply_changed(k->psy);
-			schedule_delayed_work(&k->poll, 0);
+			/* up: the keyboard is awake, read it.  down: just tidy up. */
+			mod_delayed_work(system_wq, &k->poll, 0);
 			break;
 		case 5:
-			/* flag byte is not understood; poll 0x4A for the status */
+			/*
+			 * Percent is in the value byte; the flag byte is not
+			 * understood.  Read 0x4A for the charge state only when
+			 * the flag changes, so a regular report does not turn
+			 * into a radio command that resets the sleep timer.
+			 */
 			mk75_set_power(k, data[6], -1);
-			if (k->features_up)
+			if (k->features_up &&
+			    (!k->batt_extra_known || k->batt_extra != data[7])) {
+				k->batt_extra = data[7];
+				k->batt_extra_known = true;
 				mod_delayed_work(system_wq, &k->poll, HZ / 2);
+			}
 			break;
 		}
 		return 0;

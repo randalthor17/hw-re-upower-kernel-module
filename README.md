@@ -23,15 +23,21 @@ Behaviours inherited from the hardware:
   2.4 GHz/BT mode; a sleeping keyboard's config is never written back.
 * Shared USB IDs (`258a:010c`, `3554:fa09`, `373b:1216`): nothing is registered until the device answers like
   the documented one (MK75 config layout; R1 NK cid/mid 2/8). A sleeping device behind a dongle is retried.
-* A dongle instance drops its battery and LED after ~2 min without an answer (asleep, or moved to the cable),
-  so no stale duplicate `kbd_backlight` is left, and comes back on the next answer.
+* **The dongle path never polls an identified keyboard.** In the firmware every radio command except direct-LED
+  (`0x08`) resets the keyboard's sleep timer, so a periodic read (the driver used to read every 30 s) kept it awake
+  for ever. Now the driver reads only at load (a few retries, 10 s apart) and after the keyboard's own unsolicited
+  frames: link up, or a battery report whose flag byte changed. Battery percent comes from the report itself.
+  On a link-down frame, or after four unanswered reads, the battery and LED are dropped (no stale duplicate
+  `kbd_backlight`) and nothing more is sent until the keyboard speaks again. The cable path still polls every 30 s
+  (the sleep timer does not run in cable mode). A backlight change over the dongle is still a radio write and so
+  counts as activity, which is fine: you just pressed something.
 * UPower labels the mouse a "keyboard" under the dongle's USB name: it takes both from the USB parent.
 
 ## Tested live (kernel 6.18.63)
 
 Both devices, via dongle and via cable: batteries show in UPower (charging, full and discharging seen),
 `kbd_backlight` is picked up by UPower (max 4), and brightness writes read back and restore on the device.
-Not exercised: long-idle behaviour, the Fn-key refresh and the `-EBUSY` guard (keyboard on cable in wireless mode).
+Not exercised: long-idle behaviour (the event-driven dongle path above is untested on the keyboard: whether it sends link and battery frames on wake is from the docs), the Fn-key refresh and the `-EBUSY` guard (keyboard on cable in wireless mode).
 Run `sudo tools/live-test.sh` to repeat the checks.
 
 ## Build / use (Nix)
