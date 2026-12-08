@@ -112,6 +112,8 @@ struct mk75 {
 
 	/* ---- features ---- */
 	bool features_up;
+	struct mutex feat_lock;		/* register / unregister of the entries */
+	struct list_head node;		/* mk75_devs */
 	int last_err;
 	int fails;
 	struct led_classdev kbd_led;
@@ -629,18 +631,72 @@ static int mk75_poll_power(struct mk75 *k)
 /* Feature registration, polling, events                               */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The cable and the dongle show the same keyboard, but only one transport is
+ * live at a time (the keyboard answers the dongle in 2.4 GHz mode and the cable
+ * in wired mode).  One copy of the battery and backlight is enough, so a cable
+ * instance that comes up pushes the dongle instances out, and they come back
+ * when it goes away.
+ */
+static LIST_HEAD(mk75_devs);
+static DEFINE_MUTEX(mk75_devs_lock);
+
 static void mk75_unregister_features(struct mk75 *k)
 {
-	if (!k->features_up)
-		return;
-	k->features_up = false;
-	led_classdev_unregister(&k->kbd_led);
-	power_supply_unregister(k->psy);
-	k->psy = NULL;
+	mutex_lock(&k->feat_lock);
+	if (k->features_up) {
+		k->features_up = false;
+		led_classdev_unregister(&k->kbd_led);
+		power_supply_unregister(k->psy);
+		k->psy = NULL;
+	}
+	mutex_unlock(&k->feat_lock);
+}
+
+/* mk75_devs_lock held */
+static bool mk75_wired_up(void)
+{
+	struct mk75 *o;
+
+	list_for_each_entry(o, &mk75_devs, node)
+		if (!o->wireless && READ_ONCE(o->features_up))
+			return true;
+	return false;
+}
+
+/* mk75_devs_lock held: a cable instance is about to register */
+static void mk75_drop_dongles(void)
+{
+	struct mk75 *o;
+
+	list_for_each_entry(o, &mk75_devs, node) {
+		if (!o->wireless)
+			continue;
+		WRITE_ONCE(o->link_down, true);
+		if (READ_ONCE(o->features_up))
+			hid_info(o->hdev, "mk75: keyboard is on the cable, dropping the dongle copy\n");
+		mk75_unregister_features(o);
+	}
+}
+
+/* The cable instance is gone: let the dongle instances look again */
+static void mk75_wake_dongles(void)
+{
+	struct mk75 *o;
+
+	mutex_lock(&mk75_devs_lock);
+	list_for_each_entry(o, &mk75_devs, node) {
+		if (!o->wireless)
+			continue;
+		WRITE_ONCE(o->link_down, false);
+		o->fails = 0;
+		mod_delayed_work(system_wq, &o->poll, HZ);
+	}
+	mutex_unlock(&mk75_devs_lock);
 }
 
 /* Called once the config block has been read, so the LED has a value. */
-static int mk75_register_features(struct mk75 *k)
+static int __mk75_register_features(struct mk75 *k)
 {
 	struct hid_device *hdev = k->hdev;
 	struct power_supply_desc *desc;
@@ -680,6 +736,24 @@ static int mk75_register_features(struct mk75 *k)
 	return 0;
 }
 
+static int mk75_register_features(struct mk75 *k)
+{
+	int ret;
+
+	mutex_lock(&mk75_devs_lock);
+	if (k->wireless && mk75_wired_up()) {
+		ret = -EBUSY;		/* the cable copy owns the entries */
+	} else {
+		if (!k->wireless)
+			mk75_drop_dongles();	/* before ours exist: no name clash */
+		mutex_lock(&k->feat_lock);
+		ret = __mk75_register_features(k);
+		mutex_unlock(&k->feat_lock);
+	}
+	mutex_unlock(&mk75_devs_lock);
+	return ret;
+}
+
 static void mk75_poll_work(struct work_struct *work)
 {
 	struct mk75 *k = container_of(work, struct mk75, poll.work);
@@ -700,6 +774,16 @@ static void mk75_poll_work(struct work_struct *work)
 		return;
 	}
 
+	if (k->wireless && !k->features_up) {
+		bool wired;
+
+		mutex_lock(&mk75_devs_lock);
+		wired = mk75_wired_up();
+		mutex_unlock(&mk75_devs_lock);
+		if (wired)
+			return;		/* nothing to read: the cable copy has it */
+	}
+
 	mutex_lock(&k->cfg_lock);
 	ret = mk75_cfg_read(k);
 	mutex_unlock(&k->cfg_lock);
@@ -714,7 +798,11 @@ static void mk75_poll_work(struct work_struct *work)
 		k->fails = 0;
 		if (!k->features_up) {
 			/* Only claim the device once its config reads as an MK75's */
-			if (mk75_register_features(k))
+			int err = mk75_register_features(k);
+
+			if (err == -EBUSY)
+				return;
+			if (err)
 				hid_warn(k->hdev, "mk75: registration failed\n");
 			else
 				hid_info(k->hdev, "mk75: keyboard identified (%s)\n",
@@ -807,8 +895,12 @@ static int mk75_raw_event(struct hid_device *hdev, struct hid_report *report,
 			 * into a radio command that resets the sleep timer.
 			 */
 			mk75_set_power(k, data[6], -1);
-			if (k->features_up &&
-			    (!k->batt_extra_known || k->batt_extra != data[7])) {
+			if (!k->features_up) {
+				/* a battery report means the keyboard is awake on the link */
+				WRITE_ONCE(k->link_down, false);
+				k->fails = 0;
+				mod_delayed_work(system_wq, &k->poll, HZ / 2);
+			} else if (!k->batt_extra_known || k->batt_extra != data[7]) {
 				k->batt_extra = data[7];
 				k->batt_extra_known = true;
 				mod_delayed_work(system_wq, &k->poll, HZ / 2);
@@ -887,23 +979,33 @@ static int mk75_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	k->wireless = rx_ctl;
 	mutex_init(&k->io_lock);
 	mutex_init(&k->cfg_lock);
+	mutex_init(&k->feat_lock);
 	spin_lock_init(&k->rx_lock);
 	spin_lock_init(&k->state_lock);
 	init_completion(&k->rx_done);
 	INIT_DELAYED_WORK(&k->poll, mk75_poll_work);
 	INIT_WORK(&k->event_work, mk75_event_work);
 	hid_set_drvdata(hdev, k);
+	mutex_lock(&mk75_devs_lock);
+	list_add_tail(&k->node, &mk75_devs);
+	mutex_unlock(&mk75_devs_lock);
 
 	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
 	if (ret)
-		return ret;
+		goto err_list;
 	ret = hid_hw_open(hdev);
 	if (ret) {
 		hid_hw_stop(hdev);
-		return ret;
+		goto err_list;
 	}
 	schedule_delayed_work(&k->poll, HZ);
 	return 0;
+
+err_list:
+	mutex_lock(&mk75_devs_lock);
+	list_del(&k->node);
+	mutex_unlock(&mk75_devs_lock);
+	return ret;
 }
 
 static void mk75_remove(struct hid_device *hdev)
@@ -914,6 +1016,11 @@ static void mk75_remove(struct hid_device *hdev)
 		cancel_delayed_work_sync(&k->poll);
 		cancel_work_sync(&k->event_work);
 		mk75_unregister_features(k);
+		mutex_lock(&mk75_devs_lock);
+		list_del(&k->node);
+		mutex_unlock(&mk75_devs_lock);
+		if (!k->wireless)
+			mk75_wake_dongles();	/* the cable copy is gone */
 		hid_hw_close(hdev);
 	}
 	hid_hw_stop(hdev);

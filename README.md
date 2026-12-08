@@ -28,7 +28,8 @@ Behaviours inherited from the hardware:
   for ever. Now the driver reads only at load (a few retries, 10 s apart) and after the keyboard's own unsolicited
   frames: link up, or a battery report whose flag byte changed. Battery percent comes from the report itself.
   On a link-down frame, or after four unanswered reads, the battery and LED are dropped (no stale duplicate
-  `kbd_backlight`) and nothing more is sent until the keyboard speaks again. The cable path still polls every 30 s
+  `kbd_backlight`) and nothing more is sent until the keyboard speaks again. The cable and dongle instances never both hold the entries: when the cable instance registers it
+  drops the dongle copy first (no `kbd_backlight_1` name clash), and when it goes away the dongle instances look again. The cable path still polls every 30 s
   (the sleep timer does not run in cable mode). A backlight change over the dongle is still a radio write and so
   counts as activity, which is fine: you just pressed something.
 * UPower labels the mouse a "keyboard" under the dongle's USB name: it takes both from the USB parent.
