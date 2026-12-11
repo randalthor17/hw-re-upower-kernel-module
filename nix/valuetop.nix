@@ -15,10 +15,20 @@ in {
         type = lib.types.bool;
         default = true;
         description = ''
-          Also load the out-of-tree it87 hwmon driver (frankcrawford's fork).
+          Load the it87 hwmon driver at boot, with ignore_resource_conflict=1.
           The display's cooler RPM comes from the motherboard's ITE Super I/O
-          fan tachometer, which mainline kernels do not expose on recent
-          Gigabyte boards.
+          fan tachometer, and Gigabyte's ACPI claims its ports.
+        '';
+      };
+      outOfTree = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Use the out-of-tree it87 (frankcrawford's fork, nixpkgs'
+          kernelPackages.it87) instead of the kernel's own. Only for chips the
+          kernel's it87 lacks: recent kernels already support the IT8689E.
+          It is installed under updates/, which depmod prefers over the
+          in-tree module, so the two never collide in the modules tree.
         '';
       };
       forceId = lib.mkOption {
@@ -37,7 +47,19 @@ in {
   config = lib.mkIf cfg.enable {
     boot.extraModulePackages = [
       (config.boot.kernelPackages.callPackage ./valuetop-package.nix { })
-    ] ++ lib.optional cfg.it87.enable config.boot.kernelPackages.it87;
+    ] ++ lib.optional (cfg.it87.enable && cfg.it87.outOfTree) (
+      # In kernel/drivers/hwmon it has the same name as the in-tree module (both
+      # it87.ko.xz once out-of-tree modules are compressed), and the modules
+      # tree refuses two files at one path. updates/ is searched first instead.
+      config.boot.kernelPackages.it87.overrideAttrs (old: {
+        postInstall = (old.postInstall or "") + ''
+          for dir in $out/lib/modules/*; do
+            mkdir -p "$dir/updates"
+            mv "$dir"/kernel/drivers/hwmon/it87.ko* "$dir/updates/"
+          done
+        '';
+      })
+    );
 
     # loaded at boot (before the device is probed) so it wins over hid-generic
     boot.kernelModules = [ "hid-valuetop" ] ++ lib.optional cfg.it87.enable "it87";

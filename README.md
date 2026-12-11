@@ -72,9 +72,10 @@ or loads it.
 | `tools/valuetop-feed.sh` | copies hwmon readings (k10temp/coretemp, amdgpu/nouveau/nvidia, first non-CPU/GPU fan) into those attributes |
 
 If nothing has been written to the attributes for 5 seconds (feeder stopped or crashed) the driver sends all zeros, so a dead feeder can never leave frozen readings that look live; the next write brings the real values back. Which chip is "the CPU" or "the cooler" is policy, so it lives in the feeder, not the kernel. If no motherboard
-fan is exposed by hwmon, RPM is left unset. Recent Gigabyte boards (ITE Super I/O) need the out-of-tree `it87`,
-so the module also loads nixpkgs' `it87` with `ignore_resource_conflict=1` (`hardware.valuetop-display.it87.enable`,
-default on; `it87.forceId = "0x8689"` if dmesg reports the chip as unsupported).
+fan is exposed by hwmon, RPM is left unset. Recent Gigabyte boards (ITE Super I/O) need `it87`, so the module also
+loads the kernel's `it87` with `ignore_resource_conflict=1` (`hardware.valuetop-display.it87.enable`, default on;
+`it87.forceId = "0x8689"` if dmesg reports the chip as unsupported). Recent kernels support the IT8689E; for a chip
+the kernel's driver lacks, `it87.outOfTree = true` uses frankcrawford's fork instead (installed under `updates/`).
 
 Only on a host that has the display:
 
